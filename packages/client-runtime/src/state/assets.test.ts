@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import {
   type AssetCreateUrlResult,
   type AssetResource,
@@ -8,7 +8,9 @@ import {
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -126,6 +128,8 @@ const makeAssetUrlHarness = Effect.fn("TestAssetUrl.makeHarness")(function* (
     Atom.runtime(Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry)),
   );
   return {
+    registry,
+    atoms,
     started,
     inFlight: (environmentId: EnvironmentId) => inFlight.get(environmentId) ?? 0,
     maxInFlight: (environmentId: EnvironmentId) => maxInFlight.get(environmentId) ?? 0,
@@ -181,6 +185,64 @@ describe("asset URL requests", () => {
         yield* Queue.take(harness.started);
       }
       expect(harness.maxInFlight(remote)).toBe(ASSET_URL_MAX_IN_FLIGHT);
+    }),
+  );
+});
+
+describe("revisioned asset URLs over the real query", () => {
+  const environmentId = EnvironmentId.make("asset-revisioned");
+  const resource: AssetResource = {
+    _tag: "workspace-file",
+    threadId: ThreadId.make("thread-1"),
+    path: "docs/diagram.png",
+  };
+
+  it.effect("mints once for a new revision after the idle cache dropped the query", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeAssetUrlHarness([environmentId]);
+      const revisioned = makeRevisionedAssetUrlFamily(harness.atoms.createUrl);
+      const atom = (revision: string) =>
+        revisioned({ environmentId, input: { resource }, revision });
+      const settleMint = (revision: string) =>
+        Effect.gen(function* () {
+          yield* Queue.take(harness.started);
+          const settled = yield* Deferred.make<void>();
+          const stop = harness.registry.subscribe(atom(revision), (result) => {
+            if (result._tag === "Success" && !result.waiting)
+              Deferred.doneUnsafe(settled, Exit.void);
+          });
+          yield* harness.release(environmentId);
+          yield* Deferred.await(settled);
+          stop();
+        });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const unmountA = harness.registry.mount(atom("revision-a"));
+      vi.useRealTimers();
+      yield* settleMint("revision-a");
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      unmountA();
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(0));
+      yield* Effect.promise(() => vi.advanceTimersByTimeAsync(61 * 60_000));
+      vi.useRealTimers();
+      // Only the keep-alive runtime is left: the query and its URL are gone.
+      expect(
+        Array.from(harness.registry.getNodes().values()).every((node) => node.atom.keepAlive),
+      ).toBe(true);
+
+      const unmountB = harness.registry.mount(atom("revision-b"));
+      yield* settleMint("revision-b");
+      // Let the settled result's subscribers run; a second mint would start now.
+      yield* Effect.yieldNow;
+      const secondMint = yield* Queue.poll(harness.started);
+      const afterFirstMint = harness.registry.get(atom("revision-b"));
+      unmountB();
+
+      expect({ secondMint: Option.isSome(secondMint), waiting: afterFirstMint.waiting }).toEqual({
+        secondMint: false,
+        waiting: false,
+      });
     }),
   );
 });
